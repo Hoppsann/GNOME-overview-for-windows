@@ -55,6 +55,7 @@ internal sealed class OverviewWindow : Window
         public Rect Bounds; // DIP, for the search-results row
         public bool InGrid; // lives in the scrollable app grid instead
         public bool IsWeb;  // the "Search the web" result
+        public bool IsFile; // in the files row under the results
     }
 
     /// <summary>A web search suggestion, shown as a chip under the app results.</summary>
@@ -120,6 +121,9 @@ internal sealed class OverviewWindow : Window
 
     readonly List<Tile> _tiles = new();
     readonly List<AppTile> _apps = new();
+    readonly List<AppTile> _files = new();  // files and folders, a second row under the results
+    object? _defaultSel;                     // what search selected by itself (files may replace it)
+    readonly DispatcherTimer _fileTimer = new() { Interval = TimeSpan.FromMilliseconds(110) };
 
     // App grid ("Show apps" button at the right end of the search bar)
     readonly Border _gridButton;
@@ -327,6 +331,12 @@ internal sealed class OverviewWindow : Window
         Content = _root;
 
         _suggestTimer.Tick += (_, _) => { _suggestTimer.Stop(); FetchSuggestions(); };
+        _fileTimer.Tick += (_, _) => { _fileTimer.Stop(); FetchFiles(); };
+        // A newly installed app: show it in the results you're looking at, without typing again.
+        AppCatalog.Changed += () => Dispatcher.BeginInvoke(() =>
+        {
+            if (_state == State.Open && !_gridMode && Searching) OnQueryChanged();
+        });
 
         PreviewKeyDown += OnPreviewKeyDown;
         PreviewMouseMove += OnPreviewMouseMove;
@@ -460,7 +470,7 @@ internal sealed class OverviewWindow : Window
             // Cover only the work area, so the taskbar stays visible and clickable.
             _mon = Native.MonitorWorkRect(monitor);
             if (_mon.Width <= 0 || _mon.Height <= 0) _mon = _monFull;
-            ShowAutoHideTaskbar(monitor); // with auto-hide on, the work area is the whole screen: make room
+            PrepareTaskbar(monitor); // keep it visible; with auto-hide on, also make room for it
             int mw = _mon.Width, mh = _mon.Height;
 
             var items = WindowEnumerator.Enumerate(_hwnd, loadIcons: false); // missing icons load async
@@ -479,6 +489,7 @@ internal sealed class OverviewWindow : Window
             ApplyChrome();
             ClearTiles();
             ClearApps();
+            ClearFiles();
             _empty.Visibility = Visibility.Collapsed;
 
             Show();
@@ -486,7 +497,7 @@ internal sealed class OverviewWindow : Window
             Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, _mon.Left, _mon.Top, mw, mh, 0);
             Native.ForceForeground(_hwnd);
             Activate();
-            RaiseTaskbar(); // activating the overview put it above an auto-hide taskbar
+            RaiseTaskbar(); // activating the overview put it above the taskbar
             _search.Focus();
             Keyboard.Focus(_search);
             UpdateLayout();
@@ -552,72 +563,115 @@ internal sealed class OverviewWindow : Window
         Native.DwmUnregisterThumbnail(old);
     }
 
-    // ------------------------------------------------------------------ auto-hide taskbar
+    // ------------------------------------------------------------------ taskbar
 
-    IntPtr _autoHideTaskbar;
-    int _taskbarEdge;      // 0 left, 1 top, 2 right, 3 bottom
-    int _taskbarThickness; // physical pixels
-    Thickness _taskbarInset; // physical pixels the window grid stays clear of (auto-hide taskbar on top)
+    IntPtr _taskbar;           // the taskbar on the overview's monitor, kept above the overview
+    bool _taskbarWasTopmost;   // false when a fullscreen app had pushed it behind itself
+    bool _cameFromFullscreen;  // the overview was opened from a fullscreen app
+    int _taskbarEdge;          // 0 left, 1 top, 2 right, 3 bottom (auto-hide only)
+    int _taskbarThickness;     // physical pixels (auto-hide only)
+    Thickness _taskbarInset;   // physical pixels the window grid stays clear of (auto-hide taskbar on top)
     DispatcherTimer _taskbarTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
 
     /// <summary>
-    /// With taskbar auto-hide on, the overview covers the whole screen but keeps the taskbar's strip
-    /// free, and keeps the taskbar above itself, including its thin hover edge, so pointing at the
-    /// bottom slides it up as usual. Windows 11 gives apps no clean way to show it unasked: nudging
-    /// the window is ignored and switching auto-hide off resizes everything, so neither is done.
+    /// Keeps the taskbar visible above the overview while it's open. Two cases need help:
+    /// <list type="bullet">
+    /// <item><b>A fullscreen app was in front</b> (game, video, F11 browser): Windows pushes the taskbar
+    /// behind it, and doesn't bring it back for the overview (Explorer ignores tool windows like this
+    /// one). So the taskbar is raised above the overview, and put behind the fullscreen app again
+    /// when you go back to it.</item>
+    /// <item><b>Auto-hide is on:</b> the overview covers the whole screen but keeps the taskbar's strip
+    /// free, and keeps the taskbar (including its hover edge) above itself, so pointing at the bottom
+    /// slides it up. Windows 11 gives apps no clean way to show it unasked.</item>
+    /// </list>
     /// </summary>
-    void ShowAutoHideTaskbar(IntPtr monitor)
+    void PrepareTaskbar(IntPtr monitor)
     {
-        _autoHideTaskbar = IntPtr.Zero;
+        _taskbar = IntPtr.Zero;
         _taskbarInset = new Thickness(0);
         _taskbarTimer.Stop();
-        if (!Native.IsTaskbarAutoHide()) return;
         var tb = Native.TaskbarOnMonitor(monitor);
-        if (tb == IntPtr.Zero || !Native.GetWindowRect(tb, out var r)) return;
+        if (tb == IntPtr.Zero) return;
+        _taskbar = tb;
+        _taskbarWasTopmost = (Native.GetWindowLongPtr(tb, Native.GWL_EXSTYLE).ToInt64() & Native.WS_EX_TOPMOST) != 0;
+        _cameFromFullscreen = Native.IsForegroundFullscreen(); // the app is still in front at this point
 
-        var m = _monFull;
-        bool horizontal = r.Width >= r.Height;
-        int thickness = horizontal ? r.Height : r.Width;
-        if (thickness <= 0 || thickness > (horizontal ? m.Height : m.Width) / 3) return;
-        // A hidden taskbar sits just past its screen edge, so its centre tells which edge that is.
-        _taskbarEdge = horizontal
-            ? ((r.Top + r.Bottom) / 2 > (m.Top + m.Bottom) / 2 ? 3 : 1)
-            : ((r.Left + r.Right) / 2 > (m.Left + m.Right) / 2 ? 2 : 0);
-        _taskbarThickness = thickness;
-        _autoHideTaskbar = tb;
-
-        // Cover the whole screen, including behind the taskbar. The taskbar is see-through, so if the
-        // overview stopped short of it, it would show the (maybe bright) app window behind it instead
-        // of the overview's background. Windows are kept clear of it with an inset instead.
-        _mon = m;
-        switch (_taskbarEdge)
+        if (Native.IsTaskbarAutoHide() && Native.GetWindowRect(tb, out var r))
         {
-            case 0: _taskbarInset.Left = thickness; break;
-            case 1: _mon.Top = m.Top + thickness; break; // top: the search bar must stay below it
-            case 2: _taskbarInset.Right = thickness; break;
-            default: _taskbarInset.Bottom = thickness; break;
+            var m = _monFull;
+            bool horizontal = r.Width >= r.Height;
+            int thickness = horizontal ? r.Height : r.Width;
+            if (thickness > 0 && thickness <= (horizontal ? m.Height : m.Width) / 3)
+            {
+                // A hidden taskbar sits just past its screen edge, so its centre tells which edge that is.
+                _taskbarEdge = horizontal
+                    ? ((r.Top + r.Bottom) / 2 > (m.Top + m.Bottom) / 2 ? 3 : 1)
+                    : ((r.Left + r.Right) / 2 > (m.Left + m.Right) / 2 ? 2 : 0);
+                _taskbarThickness = thickness;
+
+                // Cover the whole screen, including behind the taskbar. The taskbar is see-through, so if
+                // the overview stopped short of it, it would show the (maybe bright) app window behind it
+                // instead of the overview's background. Windows are kept clear of it with an inset instead.
+                _mon = m;
+                switch (_taskbarEdge)
+                {
+                    case 0: _taskbarInset.Left = thickness; break;
+                    case 1: _mon.Top = m.Top + thickness; break; // top: the search bar must stay below it
+                    case 2: _taskbarInset.Right = thickness; break;
+                    default: _taskbarInset.Bottom = thickness; break;
+                }
+            }
         }
 
         _taskbarTimer.Tick -= OnTaskbarTimer;
         _taskbarTimer.Tick += OnTaskbarTimer;
         _taskbarTimer.Start();
-        Log.Write($"auto-hide taskbar: edge {_taskbarEdge}, {thickness}px, kept above the overview");
+        if (_cameFromFullscreen || !_taskbarWasTopmost)
+            Log.Write($"opened from fullscreen (taskbar topmost: {_taskbarWasTopmost}): taskbar raised above the overview");
     }
 
     /// <summary>Only changes z-order, never the taskbar's position or state, so Explorer's own
     /// show/hide on hover keeps working undisturbed.</summary>
     void OnTaskbarTimer(object? sender, EventArgs e)
     {
-        if (_state != State.Open || _autoHideTaskbar == IntPtr.Zero) { _taskbarTimer.Stop(); return; }
-        if (!Native.IsAbove(_autoHideTaskbar, _hwnd)) RaiseTaskbar();
+        if (_state != State.Open || _taskbar == IntPtr.Zero) { _taskbarTimer.Stop(); return; }
+        if (!Native.IsAbove(_taskbar, _hwnd)) RaiseTaskbar();
     }
 
-    /// <summary>Puts the taskbar back above the overview (activating the overview puts it on top).</summary>
+    /// <summary>Puts the taskbar above the overview (activating the overview puts it on top).</summary>
     void RaiseTaskbar()
     {
-        if (_autoHideTaskbar == IntPtr.Zero) return;
-        Native.SetWindowPos(_autoHideTaskbar, Native.HWND_TOPMOST, 0, 0, 0, 0,
+        if (_taskbar == IntPtr.Zero) return;
+        Native.SetWindowPos(_taskbar, Native.HWND_TOPMOST, 0, 0, 0, 0,
             Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+    }
+
+    /// <summary>
+    /// After closing: if a fullscreen app had pushed the taskbar behind itself and you're back in a
+    /// fullscreen app now, put the taskbar behind it again, so it doesn't sit on top of your game or
+    /// video. In a normal window the taskbar belongs on top, so then it's left as it is.
+    /// </summary>
+    void RestoreTaskbar()
+    {
+        var tb = _taskbar;
+        _taskbar = IntPtr.Zero;
+        if (tb == IntPtr.Zero || (!_cameFromFullscreen && _taskbarWasTopmost)) return;
+        PutTaskbarBehindFullscreen(tb);
+        // The window you switched to may take a moment to come to the front: check once more.
+        var again = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+        again.Tick += (_, _) => { again.Stop(); if (_state == State.Hidden) PutTaskbarBehindFullscreen(tb); };
+        again.Start();
+    }
+
+    void PutTaskbarBehindFullscreen(IntPtr tb)
+    {
+        var fg = Native.GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == _hwnd || !Native.IsForegroundFullscreen()) return;
+        if (!Native.IsAbove(tb, fg)) return; // already behind it
+        const uint flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE;
+        Native.SetWindowPos(tb, Native.HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        Native.SetWindowPos(tb, fg, 0, 0, 0, 0, flags); // just behind the fullscreen app
+        Log.Write("back in a fullscreen app: taskbar put behind it again");
     }
 
     void FinishHide()
@@ -625,11 +679,13 @@ internal sealed class OverviewWindow : Window
         StopRendering();
         Hide();
         _taskbarTimer.Stop();
+        RestoreTaskbar();
         Select(null); // also clears the highlight on a reused app-grid tile
         if (_gridMode) LeaveGrid();
         ClearChips();
         ClearTiles();
         ClearApps();
+        ClearFiles();
         _sel = null;
         _state = State.Hidden;
         AppCatalog.RefreshIfStale();
@@ -1013,8 +1069,16 @@ internal sealed class OverviewWindow : Window
     void ClearApps()
     {
         foreach (var a in _apps) _stage.Children.Remove(a.Root);
+        if (_sel is AppTile sa && _apps.Contains(sa)) _sel = null;
         _apps.Clear();
-        if (_sel is AppTile) _sel = null;
+    }
+
+    void ClearFiles()
+    {
+        _fileTimer.Stop();
+        foreach (var f in _files) _stage.Children.Remove(f.Root);
+        if (_sel is AppTile sf && _files.Contains(sf)) _sel = null;
+        _files.Clear();
     }
 
     // ------------------------------------------------------------------ app grid
@@ -1048,6 +1112,7 @@ internal sealed class OverviewWindow : Window
             _search.Text = "";
             _suppressText = false;
             ClearApps();
+            ClearFiles();
             foreach (var t in _tiles) t.Visible = true;
         }
         ClearChips();
@@ -1109,13 +1174,13 @@ internal sealed class OverviewWindow : Window
     void QueueSuggestions()
     {
         _suggestTimer.Stop();
-        if (!SuggestionsOn || !Searching || _search.Text.Trim().Length < 2) { ClearChips(); return; }
+        if (!SuggestionsOn || !WebScope || WebText.Length < 2 || WebSearch.AsUrl(WebText) != null) { ClearChips(); return; }
         _suggestTimer.Start();
     }
 
     async void FetchSuggestions()
     {
-        string query = _search.Text.Trim();
+        string query = WebText;
         _suggestCts?.Cancel();
         var cts = new System.Threading.CancellationTokenSource();
         _suggestCts = cts;
@@ -1125,7 +1190,7 @@ internal sealed class OverviewWindow : Window
         catch (Exception e) { Log.Write("suggestions: " + e.Message); return; }
 
         // Ignore answers that arrive after the user typed more, closed the overview, or opened the grid.
-        if (cts.IsCancellationRequested || _state != State.Open || _gridMode || _search.Text.Trim() != query) return;
+        if (cts.IsCancellationRequested || _state != State.Open || _gridMode || WebText != query) return;
         ShowChips(list);
     }
 
@@ -1198,7 +1263,7 @@ internal sealed class OverviewWindow : Window
     void PositionChips()
     {
         double screenW = _mon.Width / _dpi, screenH = _mon.Height / _dpi;
-        double top = AppsTop + AppTileH + 12;
+        double top = ResultsBottom + 12;
         double y = top;
         int fit = 0;
         foreach (var c in _chips)
@@ -1221,6 +1286,11 @@ internal sealed class OverviewWindow : Window
     }
 
     double _chipsHeight;
+
+    const double FilesTop = AppsTop + AppTileH + 4;
+
+    /// <summary>Where the result rows end (DIP): under the files row when there is one.</summary>
+    double ResultsBottom => _files.Count > 0 ? FilesTop + AppTileH : AppsTop + AppTileH;
 
     /// <summary>Height kept free for the suggestion list while searching: room for the usual
     /// one-line suggestions, or more if they wrapped. Keeps windows still as suggestions update.</summary>
@@ -1291,6 +1361,7 @@ internal sealed class OverviewWindow : Window
         LockHover();
         Select(a);
         var app = a.App;
+        if (app.Kind != EntryKind.App) { ShowResultMenu(a, atMouse); return; }
         string? file = ShellActions.ResolveFile(app);
         bool store = ShellActions.IsStoreApp(app);
 
@@ -1298,13 +1369,42 @@ internal sealed class OverviewWindow : Window
         menu.Items.Add(MenuEntry("Open", "", () => LaunchApp(a)));
         if (!store)
             menu.Items.Add(MenuEntry("Run as administrator", "",
-                () => RunAndClose(() => ShellActions.RunAsAdmin(file ?? AppCatalog.ParsingName(app)))));
+                () => RunAndClose(() => ShellActions.RunAsAdmin(file ?? AppCatalog.ParsingName(app)!))));
         if (ShellActions.CanOpenLocation(file))
             menu.Items.Add(MenuEntry("Open file location", "", () => RunAndClose(() => ShellActions.OpenFileLocation(file!))));
         menu.Items.Add(new Separator());
         if (file != null)
             menu.Items.Add(MenuEntry("Properties", "", () => RunAndClose(() => ShellActions.ShowProperties(file))));
         menu.Items.Add(MenuEntry("Uninstall…", "", () => RunAndClose(ShellActions.OpenInstalledApps)));
+        OpenMenu(menu, a.Root, atMouse);
+    }
+
+    /// <summary>Right-click menu for files, folders, commands, settings pages and Control Panel items.</summary>
+    void ShowResultMenu(AppTile a, bool atMouse)
+    {
+        var e = a.App;
+        string? path = e.Kind is EntryKind.File or EntryKind.Folder or EntryKind.Command ? e.Target : null;
+        bool exists = path != null && !path.StartsWith(@"\\") && (File.Exists(path) || Directory.Exists(path));
+        string ext = path != null ? Path.GetExtension(path).ToLowerInvariant() : "";
+
+        var menu = new ContextMenu();
+        menu.Items.Add(MenuEntry("Open", "\uE8A7", () => LaunchApp(a)));
+        if (exists && ext is ".exe" or ".msc" or ".cpl" or ".bat" or ".cmd" or ".ps1")
+            menu.Items.Add(MenuEntry("Run as administrator", "\uE7EF", () => RunAndClose(() => ShellActions.RunAsAdmin(path!))));
+        if (exists && path!.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) < 0)
+            menu.Items.Add(MenuEntry(e.Kind == EntryKind.Folder ? "Show in parent folder" : "Open file location", "\uE838",
+                () => RunAndClose(() => ShellActions.OpenFileLocation(path!))));
+        if (path != null)
+            menu.Items.Add(MenuEntry("Copy path", "\uE8C8", () =>
+            {
+                try { Clipboard.SetText(path); } catch (Exception ex) { Log.Write(ex); }
+                Dismiss(null);
+            }));
+        if (exists)
+        {
+            menu.Items.Add(new Separator());
+            menu.Items.Add(MenuEntry("Properties", "\uE946", () => RunAndClose(() => ShellActions.ShowProperties(path!))));
+        }
         OpenMenu(menu, a.Root, atMouse);
     }
 
@@ -1343,7 +1443,16 @@ internal sealed class OverviewWindow : Window
         string? iconName = a.IsWeb ? WebSearch.BrowserExe() : AppCatalog.ParsingName(a.App);
         var glyph = new TextBlock
         {
-            Text = a.IsWeb ? "\uE774" : "\uE71D", // globe / generic app
+            Text = a.IsWeb ? "\uE774" : a.App.Kind switch // globe / kind of result
+            {
+                EntryKind.Setting or EntryKind.ControlPanel => "\uE713",  // gear
+                EntryKind.Folder => "\uE8B7",                             // folder
+                EntryKind.File => "\uE8A5",                               // document
+                EntryKind.Command => "\uE756",                            // command prompt
+                EntryKind.Power => SearchSources.PowerGlyph(a.App),
+                EntryKind.Calc => "\uE8EF",                               // calculator
+                _ => "\uE71D"                                             // generic app
+            },
             FontFamily = IconFont,
             FontSize = 36,
             Foreground = TextBrush,
@@ -1370,7 +1479,9 @@ internal sealed class OverviewWindow : Window
         img.Margin = new Thickness(0, 12, 0, 7);
         img.HorizontalAlignment = HorizontalAlignment.Center;
 
-        string label = a.IsWeb ? $"Search the web for “{_search.Text.Trim()}”" : a.App.Name;
+        string label = !a.IsWeb ? a.App.Name
+                     : WebSearch.AsUrl(WebText) is string url ? $"Open {url.Replace("https://", "")}"
+                     : $"Search the web for “{WebText}”";
         var name = new TextBlock
         {
             Text = label,
@@ -1392,7 +1503,7 @@ internal sealed class OverviewWindow : Window
             CornerRadius = new CornerRadius(14),
             Background = Brushes.Transparent,
             Child = sp,
-            ToolTip = a.IsWeb ? "Search in your default browser" : a.App.Name
+            ToolTip = a.IsWeb ? "Search in your default browser" : a.App.Detail ?? a.App.Name
         };
         a.Root.MouseEnter += (_, _) => { if (!_hoverLocked) Select(a); };
         a.Root.MouseLeftButtonUp += (_, e) => { e.Handled = true; if (!OpenKeyboardSelection()) LaunchApp(a); };
@@ -1418,7 +1529,18 @@ internal sealed class OverviewWindow : Window
             x += AppTileW + AppGap;
         }
 
-        double topDip = _apps.Count > 0 ? AppsTop + AppTileH + 24 : AppsTop + 6;
+        // Files and folders, a second row under it.
+        double filesW = _files.Count * AppTileW + Math.Max(0, _files.Count - 1) * AppGap;
+        double fx = (W / d - filesW) / 2;
+        foreach (var f in _files)
+        {
+            f.Bounds = new Rect(fx, FilesTop, AppTileW, AppTileH);
+            Canvas.SetLeft(f.Root, fx);
+            Canvas.SetTop(f.Root, FilesTop);
+            fx += AppTileW + AppGap;
+        }
+
+        double topDip = _apps.Count > 0 ? ResultsBottom + 24 : AppsTop + 6;
         // Keep the suggestion row reserved while searching, so windows don't jump when suggestions arrive.
         topDip += ChipReserve();
         var inset = _taskbarInset;
@@ -1443,7 +1565,7 @@ internal sealed class OverviewWindow : Window
 
         if (_gridMode) return; // the grid manages its own "loading" message
         _empty.Text = "No results";
-        _empty.Visibility = Searching && visible.Count == 0 && _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        _empty.Visibility = Searching && visible.Count == 0 && _apps.Count == 0 && _files.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     void MeasureLabel(Tile t)
@@ -1576,12 +1698,15 @@ internal sealed class OverviewWindow : Window
         // Ranking = how well the text matches + what you've used (Usage): what you picked for
         // these letters before (most recent first), and how often/recently you use the app.
         string query = _search.Text;
-        var tokens = Search.Tokenize(query);
+        var (scope, text) = SearchSources.ParseScope(query);
+        bool all = scope == SearchSources.Scope.All;
+        var tokens = Search.Tokenize(text);
         Tile? bestTile = null;
         double bestTileMatch = 0;
         foreach (var t in _tiles)
         {
-            if (tokens.Length == 0) { t.Visible = true; t.Score = 0; continue; }
+            if (tokens.Length == 0 && all) { t.Visible = true; t.Score = 0; continue; }
+            if (!all) { t.Visible = false; t.Score = 0; continue; } // a filter ("photos:") hides the windows
             double match = Math.Max(Search.Score(tokens, t.Win.Title),
                            Math.Max(Search.Score(tokens, t.Win.AppName),
                                     Search.Score(tokens, t.Win.ProcName) * 0.9));
@@ -1593,15 +1718,41 @@ internal sealed class OverviewWindow : Window
 
         ClearApps();
         double bestAppMatch = 0;
-        if (tokens.Length > 0)
+        AppEntry? calc = all ? SearchSources.Calculate(text) : null;
+        if (calc != null)
         {
-            var matches = AppCatalog.Apps
-                .Select(a => (a, m: Search.Score(tokens, a.Name)))
+            // Arithmetic: the answer comes first, and Enter copies it.
+            var tile = new AppTile(calc, 1000);
+            CreateAppVisuals(tile, _stage);
+            _apps.Add(tile);
+        }
+        if (tokens.Length > 0 && scope is SearchSources.Scope.All or SearchSources.Scope.Apps or SearchSources.Scope.Settings)
+        {
+            // Apps, then what else Start's search finds: Windows Tools, places and drives, Settings pages,
+            // Control Panel, power actions, and Run-dialog commands and paths ("regedit", "%appdata%").
+            IEnumerable<AppEntry> candidates = scope switch
+            {
+                SearchSources.Scope.Apps => AppCatalog.Apps.Concat(AppCatalog.Extras.Where(e => e.Kind == EntryKind.App)),
+                SearchSources.Scope.Settings => SearchSources.SettingsPages.Concat(AppCatalog.Extras.Where(e => e.Kind == EntryKind.ControlPanel)),
+                _ => AppCatalog.Apps.Concat(AppCatalog.Extras).Concat(SearchSources.SettingsPages).Concat(SearchSources.PowerActions)
+            };
+            var command = all ? SearchSources.MatchCommand(text) : null;
+            if (command != null)
+            {
+                // Typing an app's exe name finds the app itself already ("regedit" → Registry Editor).
+                string stem = command.ExeStem ?? "";
+                bool known = stem.Length > 0 && AppCatalog.Apps.Concat(AppCatalog.Extras).Any(a => a.ExeStem == stem);
+                if (!known) candidates = candidates.Append(command);
+            }
+            var matches = candidates
+                // A typed path is surely meant; a program name ("winver") ranks just under a strong app match.
+                .Select(a => (a, m: a == command ? (command.Kind == EntryKind.Command && command.ExeStem != null ? 88 : 97)
+                                                 : SearchSources.Match(tokens, a)))
                 .Where(x => x.m > 0)
                 .Select(x => (x.a, x.m, s: x.m + Usage.Bonus(x.a.Id, query)))
                 .OrderByDescending(x => x.s)
                 .ThenBy(x => x.a.Name.Length)
-                .Take(Math.Min(MaxAppResults, AppTilesThatFit()) - 1) // - 1: room for the web search tile
+                .Take(Math.Min(MaxAppResults, AppTilesThatFit()) - (all ? 1 : 0) - (calc != null ? 1 : 0)) // room for web/answer
                 .ToList();
             foreach (var (a, m, s) in matches)
             {
@@ -1610,26 +1761,124 @@ internal sealed class OverviewWindow : Window
                 _apps.Add(tile);
                 bestAppMatch = Math.Max(bestAppMatch, m);
             }
+        }
+        if (tokens.Length > 0 && WebScope)
+        {
             // Always offer a web search as the last result.
             var web = new AppTile(WebEntry, 0) { IsWeb = true };
             CreateAppVisuals(web, _stage);
             _apps.Add(web);
         }
 
+        FilterFiles(tokens);
+        if (_chips.Count > 0) PositionChips(); // the files row may have come or gone
         Relayout();
         StartAnim(FilterMs, 1, null);
         QueueSuggestions();
+        QueueFiles();
 
         // Default selection (what Enter does): the best window or app match, unless nothing
         // matches well, e.g. "how many days until christmas", then the web search.
-        if (tokens.Length == 0) { SelectDefault(); return; } // search cleared: back to the previous window
+        // No app matched well: it may have been installed just now, so read the list again (the results
+        // update by themselves if it turns up).
+        if (tokens.Length > 0 && scope is SearchSources.Scope.All or SearchSources.Scope.Apps && bestAppMatch < 80)
+            AppCatalog.RefreshSoon();
+        if (tokens.Length == 0 && all) { SelectDefault(); return; } // search cleared: back to the previous window
+        if (calc != null) { Select(_apps[0]); _defaultSel = _sel; return; }
+        if (scope == SearchSources.Scope.Web && WebSearch.AsUrl(text) == null && _apps.Count > 0) { Select(_apps[^1]); _defaultSel = _sel; return; }
         var bestApp = _apps.FirstOrDefault(a => !a.IsWeb); // already sorted best-first
         double appScore = bestApp?.Score ?? 0, winScore = bestTile?.Score ?? 0;
+        bool keepFile = _sel is AppTile { IsFile: true } && !ReferenceEquals(_sel, _defaultSel); // picked by you
         // "Nothing matches well" is judged on the text match alone, not on usage.
-        if (Math.Max(bestAppMatch, bestTileMatch) < WebThreshold) Select(_apps.First(a => a.IsWeb));
+        if (keepFile) { }
+        else if (Math.Max(bestAppMatch, bestTileMatch) < WebThreshold)
+        {
+            var file = _files.FirstOrDefault();
+            var webTile = _apps.FirstOrDefault(a => a.IsWeb);
+            if (file != null && (file.Score >= WebThreshold || webTile == null)) Select(file);
+            else Select(webTile ?? bestApp);
+        }
         else if (bestTile != null && winScore >= appScore) Select(bestTile);
         else if (bestApp != null && OpenWindowOf(bestApp) is Tile open) Select(open); // already open: switch, don't start another
         else Select(bestApp);
+        if (!keepFile) _defaultSel = _sel;
+    }
+
+    // ------------------------------------------------------------------ file results
+
+    const int MaxFileResults = 8;
+    bool FilesOn => App.Settings.SearchFiles && !_gridMode;
+
+    /// <summary>Whether this search looks for files: two letters or more, or a file filter ("photos:") alone.</summary>
+    bool WantsFiles()
+    {
+        if (!FilesOn) return false;
+        var (scope, text) = Scoped;
+        if (SearchSources.IsFileScope(scope)) return true;
+        return scope == SearchSources.Scope.All && text.Trim().Length >= 2 && SearchSources.Calculate(text) == null;
+    }
+
+    /// <summary>Drops file results that no longer match what's typed, at once (new ones follow shortly).</summary>
+    void FilterFiles(string[] tokens)
+    {
+        if (!WantsFiles()) { ClearFiles(); return; }
+        foreach (var f in _files.ToList())
+        {
+            if (tokens.Length == 0 || Search.Score(tokens, f.App.Name) > 0 || f.Score < WebThreshold) continue;
+            _stage.Children.Remove(f.Root);
+            if (ReferenceEquals(_sel, f)) _sel = null;
+            _files.Remove(f);
+        }
+    }
+
+    void QueueFiles()
+    {
+        _fileTimer.Stop();
+        if (WantsFiles()) _fileTimer.Start();
+    }
+
+    void FetchFiles()
+    {
+        if (_state != State.Open || !WantsFiles()) return;
+        int max = Math.Min(MaxFileResults, AppTilesThatFit());
+        SearchSources.FindFiles(_search.Text, max, ShowFiles);
+    }
+
+    void ShowFiles(string query, List<SearchSources.FileHit> hits)
+    {
+        // Ignore answers to text that's no longer in the box, or that arrive after closing.
+        if (_state != State.Open || !WantsFiles() || _search.Text != query) return;
+        int max = Math.Min(MaxFileResults, AppTilesThatFit());
+        int selIndex = _sel is AppTile st && _files.Contains(st) ? _files.IndexOf(st) : -1;
+        bool wasDefault = ReferenceEquals(_sel, _defaultSel);
+        ClearFiles();
+        // Places already in the row above (Downloads, a drive) aren't shown twice.
+        var above = new HashSet<string>(_apps.Where(x => x.App.Target != null).Select(x => x.App.Target!.TrimEnd('\\')),
+                                         StringComparer.OrdinalIgnoreCase);
+        var ranked = hits
+            .Where(h => !above.Contains(h.Entry.Target!.TrimEnd('\\')))
+            .Select(h => (h.Entry, s: h.Score + Usage.Bonus(h.Entry.Id, query)))
+            .OrderByDescending(x => x.s)
+            .Take(max);
+        foreach (var (entry, score) in ranked)
+        {
+            var tile = new AppTile(entry, score) { IsFile = true };
+            CreateAppVisuals(tile, _stage);
+            _files.Add(tile);
+        }
+        PositionChips();
+        Relayout();
+        StartAnim(FilterMs, 1, null);
+
+        if (selIndex >= 0 && _files.Count > 0) Select(_files[Math.Min(selIndex, _files.Count - 1)]);
+        else if (wasDefault || _sel == null)
+        {
+            // Nothing else matched well, but a file does (or only files are wanted): make it what Enter opens.
+            bool onlyFiles = SearchSources.IsFileScope(Scoped.Scope);
+            bool webDefault = _sel is AppTile { IsWeb: true } || _sel == null;
+            var best = _files.FirstOrDefault();
+            if (webDefault && best != null && (onlyFiles || best.Score >= WebThreshold)) { Select(best); _defaultSel = best; }
+        }
     }
 
     /// <summary>How many result tiles fit side by side on this screen.</summary>
@@ -1652,6 +1901,7 @@ internal sealed class OverviewWindow : Window
     {
         if (_gridMode) return new List<object>(_gridApps);
         var list = new List<object>(_apps);
+        list.AddRange(_files);
         list.AddRange(_chips);
         // _tiles is in the same order the layout fills its rows, so this is reading order:
         // left to right along each row, then the next row down.
@@ -1664,6 +1914,14 @@ internal sealed class OverviewWindow : Window
         _tiles.Where(t => t.Visible).OrderByDescending(t => t.Mru).ThenBy(t => t.ZIndex).ToList();
 
     bool Searching => _search.Text.Trim().Length > 0;
+
+    /// <summary>The search with a filter word split off: "photos: beach" → (Photos, "beach").</summary>
+    (SearchSources.Scope Scope, string Text) Scoped => SearchSources.ParseScope(_search.Text);
+
+    /// <summary>The text that goes to the web: what's typed, minus a filter word.</summary>
+    string WebText => Scoped.Text.Trim();
+
+    bool WebScope => Scoped.Scope is SearchSources.Scope.All or SearchSources.Scope.Web;
 
     Rect BoundsOf(object o) => o switch
     {
@@ -1869,6 +2127,7 @@ internal sealed class OverviewWindow : Window
             return;
         }
         foreach (var a in _apps) if (a.Root.IsMouseOver) { Select(a); return; }
+        foreach (var f in _files) if (f.Root.IsMouseOver) { Select(f); return; }
         foreach (var c in _chips) if (c.Root.IsMouseOver) { Select(c); return; }
         foreach (var t in _tiles) if (t.Visible && (t.Ring.IsMouseOver || t.Label.IsMouseOver)) { Select(t); return; }
     }
@@ -1902,8 +2161,20 @@ internal sealed class OverviewWindow : Window
         // Started on another thread (Store apps can take seconds), allowed to take focus.
         var app = a.App;
         string query = _search.Text;
+        if (app.Kind == EntryKind.Calc)
+        {
+            try { Clipboard.SetText(app.Target ?? ""); } catch (Exception e) { Log.Write(e); }
+            Dismiss(null);
+            return;
+        }
         if (!a.IsWeb) Usage.RecordPick(app.Id, query); // search learns: these letters → this app
-        if (a.IsWeb) Launcher.Run(() => WebSearch.Run(query));
+        if (a.IsWeb)
+        {
+            string text = WebText;
+            string? url = WebSearch.AsUrl(text);
+            if (url != null) Launcher.Run(() => WebSearch.OpenUrl(url)); // "youtube.com": go there, don't search for it
+            else Launcher.Run(() => WebSearch.Run(text));
+        }
         else Launcher.Run(() => AppCatalog.Launch(app));
         Dismiss(null);
     }

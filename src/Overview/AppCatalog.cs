@@ -2,17 +2,33 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Windows.Media;
 
 namespace Overview;
 
+/// <summary>What a search result is. Everything but App comes from <see cref="SearchSources"/>.</summary>
+internal enum EntryKind { App, Setting, ControlPanel, Command, File, Folder, Power, Calc }
+
 internal sealed class AppEntry
 {
     public string Name = "";
-    /// <summary>shell:AppsFolder id (AUMID or known-folder path) when IsShellApp, otherwise a .lnk path.</summary>
+    /// <summary>shell:AppsFolder id (AUMID or known-folder path) when IsShellApp, otherwise a .lnk path.
+    /// For other kinds: a unique key for usage ranking ("ms-settings:…", "cp:…", "file:…").</summary>
     public string Id = "";
     public bool IsShellApp;
+    public EntryKind Kind = EntryKind.App;
+    /// <summary>What opens: an ms-settings: URI, a shell parsing name, or a file/folder/command path.</summary>
+    public string? Target;
+    /// <summary>Extra words it's found by (settings pages), matched by word start.</summary>
+    public string? Keywords;
+    /// <summary>The exe's name without ".exe" ("cmd", "regedit"), so typing it finds the app, like Start does.</summary>
+    public string? ExeStem;
+    /// <summary>Shown as the tooltip, e.g. a file's full path.</summary>
+    public string? Detail;
+    /// <summary>Found by search, but not listed in the app grid (Windows Tools and other hidden Start Menu shortcuts).</summary>
+    public bool HiddenFromGrid;
 }
 
 /// <summary>
@@ -24,6 +40,8 @@ internal static class AppCatalog
     sealed class Snapshot
     {
         public List<AppEntry> Apps = new();
+        /// <summary>Searchable but not in the grid: hidden Start Menu shortcuts, Control Panel items.</summary>
+        public List<AppEntry> Extras = new();
         public Dictionary<string, string> NameById = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>exe path → app id, so a window (or a launch from the taskbar) counts for its app in search.</summary>
         public Dictionary<string, string> ExeToId = new(StringComparer.OrdinalIgnoreCase);
@@ -47,6 +65,10 @@ internal static class AppCatalog
 
     public static IReadOnlyList<AppEntry> Apps => _snap.Apps;
 
+    /// <summary>Things search finds besides the apps: Windows Tools and other Start Menu shortcuts
+    /// that "All apps" hides, and every Control Panel item and task.</summary>
+    public static IReadOnlyList<AppEntry> Extras => _snap.Extras;
+
     public static string? NameForId(string id) => _snap.NameById.TryGetValue(id, out var n) ? n : null;
 
     public static void RefreshIfStale()
@@ -54,12 +76,63 @@ internal static class AppCatalog
         if (DateTime.UtcNow - _lastRefresh > TimeSpan.FromMinutes(2)) StartRefresh();
     }
 
+    /// <summary>Raised (on a background thread) when the list of apps has changed.</summary>
+    public static event Action? Changed;
+
+    /// <summary>
+    /// For a search that found no app: maybe it was installed a moment ago. Reads the list again,
+    /// at most every few seconds; <see cref="Changed"/> follows if something new turned up.
+    /// </summary>
+    public static void RefreshSoon()
+    {
+        if (DateTime.UtcNow - _lastRefresh > TimeSpan.FromSeconds(8)) StartRefresh();
+    }
+
+    static int _pending;
+    static readonly List<FileSystemWatcher> Watchers = new();
+    static Timer? _debounce;
+
+    /// <summary>
+    /// Notices new and removed apps as it happens, so a program you just installed is found the first
+    /// time you search for it: watches the Start Menu folders (desktop programs put their shortcuts
+    /// there) and your Packages folder (Microsoft Store and other packaged apps get a folder there).
+    /// </summary>
+    public static void StartWatching()
+    {
+        if (Watchers.Count > 0) return;
+        _debounce = new Timer(_ => StartRefresh(), null, Timeout.Infinite, Timeout.Infinite);
+        void Watch(string? dir, bool subdirs, NotifyFilters filters)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            try
+            {
+                var w = new FileSystemWatcher(dir) { IncludeSubdirectories = subdirs, NotifyFilter = filters, InternalBufferSize = 32768 };
+                FileSystemEventHandler h = (_, _) => Soon();
+                w.Created += h; w.Deleted += h; w.Changed += h;
+                w.Renamed += (_, _) => Soon();
+                w.Error += (_, e) => Log.Write("app watcher: " + e.GetException().Message);
+                w.EnableRaisingEvents = true;
+                Watchers.Add(w);
+            }
+            catch (Exception e) { Log.Write($"watch {dir}: {e.Message}"); }
+        }
+        var lnk = NotifyFilters.FileName | NotifyFilters.DirectoryName;
+        Watch(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), true, lnk);
+        Watch(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), true, lnk);
+        Watch(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages"), false, NotifyFilters.DirectoryName);
+        Log.Write($"watching {Watchers.Count} folders for new apps");
+    }
+
+    /// <summary>Installers write several files in a row: refresh once things have been quiet for a moment.</summary>
+    static void Soon() => _debounce?.Change(1500, Timeout.Infinite);
+
     static long _busySinceTicks;
 
     public static void StartRefresh()
     {
         if (Interlocked.Exchange(ref _busy, 1) == 1)
         {
+            Interlocked.Exchange(ref _pending, 1); // something changed meanwhile: read it again after this one
             // A refresh is running. If it has hung in the shell for over a minute, give up on it
             // (it can finish or not on its own) and start a fresh one, so icons keep preloading.
             if (DateTime.UtcNow.Ticks - Interlocked.Read(ref _busySinceTicks) < TimeSpan.TicksPerMinute) return;
@@ -72,16 +145,22 @@ internal static class AppCatalog
             try
             {
                 var list = LoadShellApps();
-                if (list.Count == 0) list = LoadStartMenu();
-                Publish(list);
+                var startMenu = LoadStartMenu();
+                if (list.Count == 0) { list = startMenu; startMenu = new(); }
+                var extras = BuildExtras(list, startMenu);
+                Publish(list, extras);
                 Preload(list);
             }
             catch (Exception e)
             {
                 Log.Write(e);
-                try { Publish(LoadStartMenu()); } catch (Exception e2) { Log.Write(e2); }
+                try { Publish(LoadStartMenu(), new()); } catch (Exception e2) { Log.Write(e2); }
             }
-            finally { Interlocked.Exchange(ref _busy, 0); }
+            finally
+            {
+                Interlocked.Exchange(ref _busy, 0);
+                if (Interlocked.Exchange(ref _pending, 0) == 1) StartRefresh();
+            }
         })
         // Below normal: reading hundreds of apps and icons must never compete with what you're doing,
         // least of all right after signing in, when everything else is starting too.
@@ -90,32 +169,63 @@ internal static class AppCatalog
         t.Start();
     }
 
-    static void Publish(List<AppEntry> list)
+    /// <summary>
+    /// Start Menu shortcuts that "All apps" doesn't list (Windows Tools such as Services, Event Viewer
+    /// and Registry Editor live there), plus Control Panel items and tasks. Start's search finds these.
+    /// </summary>
+    static List<AppEntry> BuildExtras(List<AppEntry> apps, List<AppEntry> startMenu)
     {
-        // Same apps as before: keep the old list, so the app grid doesn't rebuild hundreds of tiles.
-        var old = _snap.Apps;
-        if (old.Count == list.Count)
+        var names = new HashSet<string>(apps.Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
+        var extras = new List<AppEntry>();
+        foreach (var e in startMenu)
+            if (names.Add(e.Name)) { e.HiddenFromGrid = true; extras.Add(e); }
+        try
         {
-            bool same = true;
-            for (int i = 0; i < list.Count && same; i++)
-                same = old[i].Id == list[i].Id && old[i].Name == list[i].Name;
-            if (same) return;
+            foreach (var e in SearchSources.LoadControlPanel())
+                if (names.Add(e.Name)) extras.Add(e);
         }
-        var snap = new Snapshot { Apps = list };
-        foreach (var a in list) snap.NameById.TryAdd(a.Id, a.Name);
-        _snap = snap; // usable right away; the exe map follows
-        try { snap.ExeToId = BuildExeMap(list); }
         catch (Exception e) { Log.Write(e); }
+        try { extras.AddRange(SearchSources.LoadPlaces()); }
+        catch (Exception e) { Log.Write(e); }
+        return extras;
+    }
+
+    static void Publish(List<AppEntry> list, List<AppEntry> extras)
+    {
+        // Same apps as before: keep the old list, so the app grid doesn't rebuild hundreds of tiles,
+        // and only work out the exes of the extras again.
+        var old = _snap;
+        bool same = old.Apps.Count == list.Count;
+        for (int i = 0; i < list.Count && same; i++)
+            same = old.Apps[i].Id == list[i].Id && old.Apps[i].Name == list[i].Name;
+        if (same) list = old.Apps;
+        bool extrasChanged = old.Extras.Count != extras.Count;
+        var snap = new Snapshot { Apps = list, Extras = extras, ExeToId = same ? old.ExeToId : new(StringComparer.OrdinalIgnoreCase) };
+        foreach (var a in list) snap.NameById.TryAdd(a.Id, a.Name);
+        foreach (var a in extras) snap.NameById.TryAdd(a.Id, a.Name);
+        _snap = snap; // usable right away; the exe map follows
+        try
+        {
+            var map = same ? new Dictionary<string, string>(old.ExeToId, StringComparer.OrdinalIgnoreCase)
+                           : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            AddExes(same ? extras : list.Concat(extras), map);
+            snap.ExeToId = map;
+        }
+        catch (Exception e) { Log.Write(e); }
+        if (!same || extrasChanged)
+        {
+            if (old.Apps.Count > 0) Log.Write($"app list changed: {old.Apps.Count} → {list.Count} apps");
+            try { Changed?.Invoke(); } catch (Exception e) { Log.Write(e); }
+        }
     }
 
     /// <summary>
-    /// Which installed app each exe belongs to. Shortcuts with arguments are skipped: those are
-    /// web apps and the like (e.g. a YouTube app that runs chrome.exe), not the program itself.
-    /// Runs on the catalog's background thread.
+    /// Which installed app each exe belongs to, and each app's exe name (so "cmd" finds Command
+    /// Prompt). Shortcuts with arguments are skipped: those are web apps and the like (e.g. a
+    /// YouTube app that runs chrome.exe), not the program itself. Runs on the catalog's background thread.
     /// </summary>
-    static Dictionary<string, string> BuildExeMap(List<AppEntry> list)
+    static void AddExes(IEnumerable<AppEntry> list, Dictionary<string, string> map)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         object? shell = null;
         try
         {
@@ -123,18 +233,20 @@ internal static class AppCatalog
             if (type != null) shell = Activator.CreateInstance(type);
             foreach (var a in list)
             {
-                if (ShellActions.IsStoreApp(a)) continue; // Store apps are matched by their app id
+                if (a.Kind != EntryKind.App || ShellActions.IsStoreApp(a)) continue; // Store apps are matched by their app id
                 string? file = ShellActions.ResolveFile(a);
                 if (file == null) continue;
                 string? exe = file.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ? ShortcutTarget(shell, file) : file;
-                if (exe != null && exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) map.TryAdd(exe, a.Id);
+                if (exe == null) continue;
+                string ext = Path.GetExtension(exe).ToLowerInvariant();
+                if (ext is ".exe" or ".msc" or ".cpl") a.ExeStem = Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
+                if (ext == ".exe") map.TryAdd(exe, a.Id);
             }
         }
         finally
         {
             if (shell != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
         }
-        return map;
     }
 
     static string? ShortcutTarget(object? shell, string lnk)
@@ -234,16 +346,24 @@ internal static class AppCatalog
         return !(n.StartsWith("uninstall") || n.Contains("readme") || n.Contains("read me") || n.EndsWith(" uninstaller"));
     }
 
-    public static string ParsingName(AppEntry a) => a.IsShellApp ? @"shell:AppsFolder\" + a.Id : a.Id;
+    public static string? ParsingName(AppEntry a) => a.Kind switch
+    {
+        EntryKind.App => a.IsShellApp ? @"shell:AppsFolder\" + a.Id : a.Id,
+        EntryKind.Setting => SearchSources.SettingsAppParsingName,
+        EntryKind.Power or EntryKind.Calc => null, // glyph only
+        _ => a.Target ?? a.Id
+    };
 
-    public static ImageSource? Icon(AppEntry a, int px) => IconLoader.ForParsingName(ParsingName(a), px);
+    public static ImageSource? Icon(AppEntry a, int px) => ParsingName(a) is string n ? IconLoader.ForParsingName(n, px) : null;
 
     public static void Launch(AppEntry a)
     {
+        if (a.Kind != EntryKind.App) { SearchSources.Open(a); return; }
         try
         {
-            if (Unelevated.TryStart(ParsingName(a))) return;
-            Process.Start(new ProcessStartInfo(ParsingName(a)) { UseShellExecute = true });
+            string target = ParsingName(a)!;
+            if (Unelevated.TryStart(target)) return;
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
         }
         catch (Exception e)
         {
