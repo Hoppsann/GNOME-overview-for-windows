@@ -30,9 +30,9 @@ internal static class SearchSources
     /// ("wallpaper" → Background). Settings, Control Panel, places and power only count when a word
     /// starts with what's typed, as in Start: no fuzzy matches from those, they'd crowd out the apps.
     /// </summary>
-    public static (int Tier, double Score) Match(string[] tokens, AppEntry a)
+    public static (int Tier, double Score) Match(string[] tokens, AppEntry a, bool typos = false)
     {
-        var best = Search.Match(tokens, a.Name);
+        var best = Search.Match(tokens, a.Name, typos);
         void Offer(int tier, double score)
         {
             if (best.Tier < 0 || tier < best.Tier || (tier == best.Tier && score > best.Score)) best = (tier, score);
@@ -585,6 +585,60 @@ internal static class SearchSources
         Page("Update history", "windowsupdate-history", "updates"),
         Page("Advanced options", "windowsupdate-options", "windows update delivery optimization"),
         Page("Windows Insider Program", "windowsinsider", "insider preview"),
+        // More pages from Microsoft's list of Settings links
+        Page("Advanced display", "display-advanced", "refresh rate hz display information"),
+        Page("Sound devices", "sound-devices", "manage sound devices disable audio devices"),
+        Page("Microphone properties", "sound-defaultinputproperties", "default microphone input volume"),
+        Page("Speaker properties", "sound-defaultoutputproperties", "default audio output spatial sound"),
+        Page("Battery usage", "batterysaver-usagedetails", "battery use per app"),
+        Page("Default save locations", "savelocations", "where new content is saved"),
+        Page("Device encryption", "deviceencryption", "bitlocker encrypt"),
+        Page("Energy recommendations", "energyrecommendations", "power saving"),
+        Page("Presence sensing", "presence", "wake on approach lock on leave"),
+        Page("Storage Sense", "storagepolicies", "automatic cleanup temporary files recycle bin"),
+        Page("Cleanup recommendations", "storagerecommendations", "free up space large files"),
+        Page("Disks & volumes", "disksandvolumes", "partitions drives format disk management"),
+        Page("Region", "regionformatting", "regional format number format date format"),
+        Page("Advanced keyboard settings", "keyboard-advanced", "input method switch language bar"),
+        Page("Touch keyboard", "personalization-touchkeyboard", "on-screen keyboard size"),
+        Page("Touch", "devices-touch", "touch gestures"),
+        Page("Dynamic Lighting", "personalization-lighting", "rgb lighting leds"),
+        Page("Folders on Start", "personalization-start-places", "start folders documents downloads"),
+        Page("Dynamic lock", "signinoptions-dynamiclock", "lock when away bluetooth phone"),
+        Page("Set up Windows Hello face", "signinoptions-launchfaceenrollment", "face recognition"),
+        Page("Set up Windows Hello fingerprint", "signinoptions-launchfingerprintenrollment", "fingerprint"),
+        Page("Set up a PIN", "signinoptions-launchpinenrollment", "pin"),
+        Page("Set up a kiosk", "assignedaccess", "assigned access"),
+        Page("Manage known networks", "network-wifisettings", "forget network saved wifi networks"),
+        Page("Cellular", "network-cellular", "sim mobile data"),
+        Page("Audio", "easeofaccess-audio", "mono audio"),
+        Page("Hearing devices", "easeofaccess-hearingaids", "hearing aids"),
+        Page("Keyboard accessibility", "easeofaccess-keyboard", "sticky keys filter keys on-screen keyboard"),
+        Page("Mouse keys", "easeofaccess-mouse", "numeric keypad mouse"),
+        Page("Visual effects", "easeofaccess-visualeffects", "animation effects transparency scrollbars"),
+        Page("Eye control", "easeofaccess-eyecontrol", "eye tracker"),
+        Page("Delivery Optimization", "delivery-optimization", "download updates from other pcs"),
+        Page("Active hours", "windowsupdate-activehours", "windows update restart"),
+        Page("Optional updates", "windowsupdate-optionalupdates", "drivers windows update"),
+        Page("Check for updates", "windowsupdate-action", "windows update"),
+        Page("Activity history", "privacy-activityhistory", "timeline privacy"),
+        Page("App diagnostics", "privacy-appdiagnostics", "privacy"),
+        Page("Diagnostics & feedback", "privacy-feedback", "telemetry diagnostic data privacy"),
+        Page("Inking & typing personalization", "privacy-speechtyping", "privacy"),
+        Page("Speech privacy", "privacy-speech", "online speech recognition"),
+        Page("Notification access", "privacy-notifications", "privacy"),
+        Page("Account info access", "privacy-accountinfo", "privacy"),
+        Page("Contacts access", "privacy-contacts", "privacy"),
+        Page("Calendar access", "privacy-calendar", "privacy"),
+        Page("Documents access", "privacy-documents", "privacy"),
+        Page("Downloads folder access", "privacy-downloadsfolder", "privacy"),
+        Page("Pictures access", "privacy-pictures", "privacy photos"),
+        Page("Videos access", "privacy-videos", "privacy"),
+        Page("Music library access", "privacy-musiclibrary", "privacy"),
+        Page("File system access", "privacy-broadfilesystemaccess", "privacy"),
+        Page("Screenshots access", "privacy-graphicscaptureprogrammatic", "screen capture privacy"),
+        Page("Radios", "privacy-radios", "bluetooth privacy"),
+        Page("Voice activation", "privacy-voiceactivation", "voice assistant privacy"),
     };
 
     // ------------------------------------------------------------------ Control Panel

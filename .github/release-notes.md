@@ -1,8 +1,6 @@
-## What's new in 1.12.0
-Search ranks and matches more like Start:
-- **Uses what Windows knows about your apps.** Windows keeps a count of how often and how recently you start each app from Start, the taskbar, the desktop and File Explorer; Start ranks by it. Overview now reads that too (locally, read-only), so the apps you use most come first from day one, not only after you've used Overview for a while. Turning off *Rank results by what you use* in Settings turns this off as well.
-- **Accents don't matter**: `pokemon` finds Pokémon, `cafe` finds Café.
-- **Spaces and symbols don't matter**: `7zip` finds 7-Zip, `beamngdrive` finds BeamNG.drive, `one drive` finds OneDrive.
+## What's new in 1.13.0
+- **Over 50 more Settings pages**, from Microsoft's own list of Settings links: Sound devices, Microphone and Speaker properties, Advanced display (`refresh rate`), Disks & volumes, Storage Sense, Device encryption (`bitlocker`), Region formats, Dynamic Lighting (`rgb`), Manage known networks (`forget wifi`), Visual effects, Keyboard accessibility (`sticky keys`), Active hours, Optional updates, Check for updates, Windows Hello setup, every Privacy permission page, and more.
+- **Typing slips are forgiven**: `dsicord` finds Discord, `chorme` Chrome, `spotofy` Spotify. Only when nothing matches properly, and only if the first letter is right, so `weather` still searches the web. Enter opens the app.
 
 ## Download
 - **`Overview-Setup.exe`**: the installer. Choose *Start with Windows*, *Check for updates automatically* and *Desktop shortcut*. Installs for your user only, no admin needed. If you already have Overview installed with updates on, it will offer this version by itself.

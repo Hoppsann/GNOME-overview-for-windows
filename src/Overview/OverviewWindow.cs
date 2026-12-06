@@ -1749,12 +1749,12 @@ internal sealed class OverviewWindow : Window
             // ones, apps before settings, then what you use. Settings and the like get a few places
             // at most while apps match, so they can never push the apps out of the row.
             int slots = Math.Max(1, Math.Min(MaxAppResults, AppTilesThatFit()) - (all ? 1 : 0) - (calc != null ? 1 : 0));
-            var ranked = candidates
+            List<(AppEntry a, int tier, double m, double s, int g)> Rank(bool typos) => candidates
                 .Select(a =>
                 {
                     var (tier, m) = a == command
                         ? (0, command.Kind == EntryKind.Command && command.ExeStem != null ? 88.0 : 97.0) // a typed path is surely meant
-                        : SearchSources.Match(tokens, a);
+                        : SearchSources.Match(tokens, a, typos);
                     if (tier < 0) return (a, tier: -1, m: 0.0, s: 0.0, g: 1);
                     double bonus = Usage.Bonus(a.Id, query);
                     int group = SearchSources.Group(a);
@@ -1768,6 +1768,14 @@ internal sealed class OverviewWindow : Window
                 .ThenByDescending(x => x.s)
                 .ThenBy(x => x.a.Name.Length)
                 .ToList();
+            var ranked = Rank(false);
+            // Nothing at all: maybe a typing slip ("dsicord", "chorme"). Checked only then, it's slower.
+            if (!ranked.Any(x => x.tier <= 1) && tokens.Any(t => t.Length >= 4))
+            {
+                // Then the closest app is surely what's meant: Enter opens it rather than searching the web.
+                ranked = Rank(true).Select(x => x.g == 0 && x.tier == 3 ? (a: x.a, tier: x.tier, m: Math.Max(x.m, WebThreshold + 2), s: x.s + 20, g: x.g) : x)
+                                   .OrderBy(x => x.tier == 3 ? 1 : 2).ThenByDescending(x => x.s).ToList();
+            }
             // Loose matches (initials, middle of a word, letters in order) only when few real ones exist:
             // "vsc" finds Visual Studio Code, but "set" doesn't bring up Assetto Corsa.
             int real = ranked.Count(x => x.tier == 0);
