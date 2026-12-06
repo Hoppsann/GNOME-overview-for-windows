@@ -153,7 +153,9 @@ internal static class Usage
         if (key == null || !Enabled) return 0;
         double bonus = 0;
         if (_data.Apps.TryGetValue(key, out var used))
-            bonus += Math.Min(15, 5 * Math.Log2(1 + used.Count)) * (0.3 + 0.7 * Recency(used.Last));
+            bonus = Math.Min(15, 5 * Math.Log2(1 + used.Count)) * (0.3 + 0.7 * Recency(used.Last));
+        // What Windows counted (Start, taskbar, desktop): the same "most used" data Start ranks by.
+        bonus = Math.Max(bonus, WindowsUsage.Bonus(key));
 
         string q = Normalize(query);
         if (q.Length > MaxPrefix) q = q.Substring(0, MaxPrefix);

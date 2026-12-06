@@ -127,7 +127,7 @@ Overview runs entirely on your PC. It only goes online for two things, and you c
   engine (Google, Bing or Brave), the same as typing in the browser's address bar. Turn this off in the tray menu.
 - **Update checks**, if you chose them during setup. These only contact GitHub.
 
-File search reads the Windows Search index on your PC, the same one Start uses; nothing leaves your PC.
+File search reads the Windows Search index on your PC, the same one Start uses; nothing leaves your PC. To rank apps the way Start does, search also reads the launch counts Windows keeps for Start, the taskbar and the desktop (the UserAssist registry key), locally and read-only. Turning off *Rank results by what you use* in Settings stops that too.
 
 Settings, a small log and what search has learned (`usage.json`) are stored in `%APPDATA%\Overview`.
 Delete `usage.json` to make search forget.

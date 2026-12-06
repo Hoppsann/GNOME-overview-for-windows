@@ -8,13 +8,35 @@ namespace Overview;
 internal static class Search
 {
     public static string[] Tokenize(string query) =>
-        query.Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Fold(query.Trim()).ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+    /// <summary>Without accents, like Start compares: "cafe" finds "Café", "pokemon" finds "Pokémon".
+    /// Letters that are their own letter (ø, æ) stay as they are.</summary>
+    public static string Fold(string s)
+    {
+        bool plain = true;
+        foreach (char c in s) if (c > 0x7F) { plain = false; break; }
+        if (plain) return s;
+        var d = s.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(d.Length);
+        foreach (char c in d)
+            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark) sb.Append(c);
+        return sb.ToString().Normalize(NormalizationForm.FormC);
+    }
+
+    /// <summary>Only letters and digits: "7-Zip" → "7zip", "BeamNG.drive" → "beamngdrive".</summary>
+    static string Compact(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        foreach (char c in s) if (char.IsLetterOrDigit(c)) sb.Append(c);
+        return sb.ToString();
+    }
 
     /// <summary>Every token must match somewhere; returns 0 for no match.</summary>
     public static double Score(string[] tokens, string? text)
     {
         if (tokens.Length == 0 || string.IsNullOrEmpty(text)) return 0;
-        string t = text.ToLowerInvariant();
+        string t = Fold(text).ToLowerInvariant();
         double total = 0;
         foreach (var q in tokens)
         {
@@ -54,18 +76,28 @@ internal static class Search
     public static (int Tier, double Score) Match(string[] tokens, string? text)
     {
         if (tokens.Length == 0 || string.IsNullOrEmpty(text)) return (-1, 0);
-        var starts = WordStarts(text);
-        string t = text.ToLowerInvariant();
+        string folded = Fold(text);
+        var starts = WordStarts(folded);
+        string t = folded.ToLowerInvariant();
         int tier = 0;
         double total = 0;
+        bool all = true;
         foreach (var q in tokens)
         {
             var (qt, qs) = TokenMatch(q, t, starts);
-            if (qt < 0) return (-1, 0);
+            if (qt < 0) { all = false; break; }
             tier = Math.Max(tier, qt);
             total += qs;
         }
-        return (tier, total / tokens.Length);
+        var result = all ? (tier, total / tokens.Length) : (-1, 0.0);
+
+        // Typed without the spaces or symbols: "7zip" → 7-Zip, "beamngdrive" → BeamNG.drive, "one drive" → OneDrive.
+        if (result.Item1 != 0)
+        {
+            string q = Compact(string.Concat(tokens));
+            if (q.Length >= 3 && Compact(t).StartsWith(q, StringComparison.Ordinal)) return (0, 84);
+        }
+        return result;
     }
 
     static (int, double) TokenMatch(string q, string t, List<int> starts)

@@ -113,6 +113,9 @@ public sealed class App : Application
         {
             AppCatalog.StartRefresh(); // background thread, below-normal priority; also preloads icons
             AppCatalog.StartWatching(); // new installs show up in search right away
+            // Windows' own launch counts help ranking; read again when the app list changes.
+            AppCatalog.Changed += WindowsUsage.Refresh;
+            WindowsUsage.Refresh();
             _overview?.WarmUp();
             ThreadPool.QueueUserWorkItem(_ =>
             {

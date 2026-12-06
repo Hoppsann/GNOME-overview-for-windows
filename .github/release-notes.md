@@ -1,10 +1,8 @@
-## What's new in 1.11.2
-- **Apps come first again, like in Start.** Since 1.10, apps shared the results row with hundreds of Settings pages and Control Panel tasks, and a setting whose name *started* with what you typed ("Sound", "Captions") could push out an app that matched on its second word ("Google **Chrome**", "Visual Studio **Code**"). Now results are ranked the way Start ranks them:
-  - a match at the start of any word (including "OneDrive" → `drive`, "PowerShell" → `shell`) comes before loose matches,
-  - apps come before Settings, Control Panel, places and power,
-  - Settings and the like get at most a few places while apps match, and only show when a word starts with what you typed,
-  - loose matches (initials like `vsc`, letters in order) only show when nothing matches properly, so `set` no longer brings up Assetto Corsa,
-  - the same name is shown once ("Sound" is both a Settings page and a Control Panel item).
+## What's new in 1.12.0
+Search ranks and matches more like Start:
+- **Uses what Windows knows about your apps.** Windows keeps a count of how often and how recently you start each app from Start, the taskbar, the desktop and File Explorer; Start ranks by it. Overview now reads that too (locally, read-only), so the apps you use most come first from day one, not only after you've used Overview for a while. Turning off *Rank results by what you use* in Settings turns this off as well.
+- **Accents don't matter**: `pokemon` finds Pokémon, `cafe` finds Café.
+- **Spaces and symbols don't matter**: `7zip` finds 7-Zip, `beamngdrive` finds BeamNG.drive, `one drive` finds OneDrive.
 
 ## Download
 - **`Overview-Setup.exe`**: the installer. Choose *Start with Windows*, *Check for updates automatically* and *Desktop shortcut*. Installs for your user only, no admin needed. If you already have Overview installed with updates on, it will offer this version by itself.

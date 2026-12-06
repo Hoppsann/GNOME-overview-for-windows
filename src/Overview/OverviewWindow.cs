@@ -689,6 +689,7 @@ internal sealed class OverviewWindow : Window
         _sel = null;
         _state = State.Hidden;
         AppCatalog.RefreshIfStale();
+        WindowsUsage.RefreshIfStale();
     }
 
     public void ForceHide()
