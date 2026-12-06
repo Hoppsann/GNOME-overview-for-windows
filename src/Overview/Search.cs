@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 
 namespace Overview;
@@ -42,6 +43,64 @@ internal static class Search
         if (idx > 0) return 45 - Math.Min(12, idx * 0.25);
         if (q.Length >= 3 && Subsequence(q, t, out int spread)) return Math.Max(5, 28 - spread * 0.6);
         return 0;
+    }
+
+    /// <summary>
+    /// How a text matches, the way Start's search judges it. Tier 0: the text, or a word in it, starts
+    /// with what's typed ("chrome" → Google Chrome, "drive" → OneDrive). Tier 1: initials or the
+    /// middle of a word ("vsc" → Visual Studio Code). Tier 2: letters in order ("ptsh" → Photoshop).
+    /// Every typed word must match; the worst word decides the tier. Tier -1 means no match.
+    /// </summary>
+    public static (int Tier, double Score) Match(string[] tokens, string? text)
+    {
+        if (tokens.Length == 0 || string.IsNullOrEmpty(text)) return (-1, 0);
+        var starts = WordStarts(text);
+        string t = text.ToLowerInvariant();
+        int tier = 0;
+        double total = 0;
+        foreach (var q in tokens)
+        {
+            var (qt, qs) = TokenMatch(q, t, starts);
+            if (qt < 0) return (-1, 0);
+            tier = Math.Max(tier, qt);
+            total += qs;
+        }
+        return (tier, total / tokens.Length);
+    }
+
+    static (int, double) TokenMatch(string q, string t, List<int> starts)
+    {
+        if (t == q) return (0, 100);
+        if (t.StartsWith(q, StringComparison.Ordinal)) return (0, 90 - Math.Min(15, (t.Length - q.Length) * 0.2));
+        for (int k = 1; k < starts.Count; k++)
+        {
+            int i = starts[k];
+            if (string.CompareOrdinal(t, i, q, 0, q.Length) == 0) return (0, 76 - Math.Min(10, k * 2));
+        }
+        if (q.Length >= 2 && Acronym(t).StartsWith(q, StringComparison.Ordinal)) return (1, 62);
+        int idx = q.Length >= 2 ? t.IndexOf(q, StringComparison.Ordinal) : -1;
+        if (idx > 0) return (1, 45 - Math.Min(12, idx * 0.25));
+        if (q.Length >= 3 && Subsequence(q, t, out int spread)) return (2, Math.Max(5, 28 - spread * 0.6));
+        return (-1, 0);
+    }
+
+    /// <summary>Where words start: after a space or symbol, at a capital inside a word ("One|Drive",
+    /// "Power|Shell") and where digits begin ("Windows |11").</summary>
+    static List<int> WordStarts(string text)
+    {
+        var list = new List<int>();
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (!char.IsLetterOrDigit(c)) continue;
+            if (i == 0) { list.Add(i); continue; }
+            char p = text[i - 1];
+            if (!char.IsLetterOrDigit(p) ||
+                (char.IsUpper(c) && char.IsLower(p)) ||
+                (char.IsDigit(c) && !char.IsDigit(p)))
+                list.Add(i);
+        }
+        return list;
     }
 
     static string Acronym(string t)

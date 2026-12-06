@@ -1744,16 +1744,49 @@ internal sealed class OverviewWindow : Window
                 bool known = stem.Length > 0 && AppCatalog.Apps.Concat(AppCatalog.Extras).Any(a => a.ExeStem == stem);
                 if (!known) candidates = candidates.Append(command);
             }
-            var matches = candidates
-                // A typed path is surely meant; a program name ("winver") ranks just under a strong app match.
-                .Select(a => (a, m: a == command ? (command.Kind == EntryKind.Command && command.ExeStem != null ? 88 : 97)
-                                                 : SearchSources.Match(tokens, a)))
-                .Where(x => x.m > 0)
-                .Select(x => (x.a, x.m, s: x.m + Usage.Bonus(x.a.Id, query)))
-                .OrderByDescending(x => x.s)
+            // Ranked the way Start does it: real matches (a word starts with what's typed) before loose
+            // ones, apps before settings, then what you use. Settings and the like get a few places
+            // at most while apps match, so they can never push the apps out of the row.
+            int slots = Math.Max(1, Math.Min(MaxAppResults, AppTilesThatFit()) - (all ? 1 : 0) - (calc != null ? 1 : 0));
+            var ranked = candidates
+                .Select(a =>
+                {
+                    var (tier, m) = a == command
+                        ? (0, command.Kind == EntryKind.Command && command.ExeStem != null ? 88.0 : 97.0) // a typed path is surely meant
+                        : SearchSources.Match(tokens, a);
+                    if (tier < 0) return (a, tier: -1, m: 0.0, s: 0.0, g: 1);
+                    double bonus = Usage.Bonus(a.Id, query);
+                    int group = SearchSources.Group(a);
+                    if (bonus >= 30) { tier = 0; group = 0; } // you picked it for these letters before
+                    return (a, tier, m, s: m + bonus, g: group);
+                })
+                .Where(x => x.tier >= 0)
+                .OrderBy(x => x.tier)
+                .ThenBy(x => x.g)
+                .ThenBy(x => x.a.HiddenFromGrid && x.s < 90 ? 1 : 0) // stray Start Menu shortcuts after real apps
+                .ThenByDescending(x => x.s)
                 .ThenBy(x => x.a.Name.Length)
-                .Take(Math.Min(MaxAppResults, AppTilesThatFit()) - (all ? 1 : 0) - (calc != null ? 1 : 0)) // room for web/answer
                 .ToList();
+            // Loose matches (initials, middle of a word, letters in order) only when few real ones exist:
+            // "vsc" finds Visual Studio Code, but "set" doesn't bring up Assetto Corsa.
+            int real = ranked.Count(x => x.tier == 0);
+            if (real >= 3) ranked.RemoveAll(x => x.tier > 0);
+            else if (real > 0) ranked.RemoveAll(x => x.tier > 1 || (x.tier == 1 && x.m < 60)); // keep initials only
+            // One of each name: "Sound" is both a Settings page and a Control Panel item.
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            ranked.RemoveAll(x => !names.Add(x.a.Name));
+            int appsFound = ranked.Count(x => x.g == 0);
+            int otherQuota = appsFound == 0 ? slots : Math.Clamp(slots / 3, 1, 3);
+            int otherCount = Math.Min(ranked.Count(x => x.g != 0), otherQuota);
+            int appCount = Math.Min(appsFound, slots - otherCount);
+            otherCount = Math.Min(ranked.Count(x => x.g != 0), slots - appCount);
+            var matches = new List<(AppEntry a, double m, double s)>();
+            int na = 0, no = 0;
+            foreach (var x in ranked)
+            {
+                if (x.g == 0 ? na++ < appCount : no++ < otherCount) matches.Add((x.a, x.m, x.s));
+                if (matches.Count >= slots) break;
+            }
             foreach (var (a, m, s) in matches)
             {
                 var tile = new AppTile(a, s);

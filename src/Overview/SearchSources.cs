@@ -24,27 +24,46 @@ internal static class SearchSources
 
     // ------------------------------------------------------------------ matching
 
-    /// <summary>How well an entry matches, 0 for no match. Apps also match by exe name ("cmd",
-    /// "regedit", "mspaint"), settings pages by their extra words ("wallpaper" → Background).</summary>
-    public static double Match(string[] tokens, AppEntry a)
+    /// <summary>
+    /// How an entry matches, as (tier, score) like <see cref="Search.Match"/>; tier -1 for no match.
+    /// Apps also match by exe name ("cmd", "regedit", "mspaint"), settings pages by their extra words
+    /// ("wallpaper" → Background). Settings, Control Panel, places and power only count when a word
+    /// starts with what's typed, as in Start: no fuzzy matches from those, they'd crowd out the apps.
+    /// </summary>
+    public static (int Tier, double Score) Match(string[] tokens, AppEntry a)
     {
-        double m = Search.Score(tokens, a.Name);
+        var best = Search.Match(tokens, a.Name);
+        void Offer(int tier, double score)
+        {
+            if (best.Tier < 0 || tier < best.Tier || (tier == best.Tier && score > best.Score)) best = (tier, score);
+        }
         if (a.ExeStem != null && tokens.Length == 1)
         {
             string q = tokens[0];
-            if (a.ExeStem == q) m = Math.Max(m, 96);
-            else if (q.Length >= 3 && a.ExeStem.StartsWith(q, StringComparison.Ordinal)) m = Math.Max(m, 78);
+            if (a.ExeStem == q) Offer(0, 96);
+            else if (q.Length >= 3 && a.ExeStem.StartsWith(q, StringComparison.Ordinal)) Offer(0, 78);
         }
-        if (a.Keywords != null) m = Math.Max(m, WordStartScore(tokens, a.Keywords));
-        return m * a.Kind switch
+        if (a.Keywords != null && WordStartScore(tokens, a.Keywords) is > 0 and var k) Offer(0, k);
+        if (best.Tier < 0) return best;
+        if (Group(a) != 0 && best.Tier > 0) return (-1, 0);
+        return (best.Tier, best.Score * a.Kind switch
         {
             EntryKind.Setting => 0.92,
             EntryKind.ControlPanel => 0.86,
-            EntryKind.Power => 0.8,   // only when typed (nearly) in full: Enter on "Restart" by accident would hurt
+            EntryKind.Power => 0.8,
             EntryKind.Folder or EntryKind.Command => 0.9,
             _ => 1.0
-        };
+        });
     }
+
+    /// <summary>0 for apps and programs (listed first, like Start's "Apps"), 1 for everything else:
+    /// Settings, Control Panel, places and drives, power.</summary>
+    public static int Group(AppEntry a) => a.Kind switch
+    {
+        EntryKind.App or EntryKind.Calc => 0,
+        EntryKind.Command when a.ExeStem != null => 0, // a program by name: "winver"
+        _ => 1
+    };
 
     /// <summary>Every token must start a word of <paramref name="text"/>: 70 if they are whole words, else 64.</summary>
     static double WordStartScore(string[] tokens, string text)
