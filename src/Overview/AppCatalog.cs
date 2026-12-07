@@ -361,7 +361,9 @@ internal static class AppCatalog
         if (a.Kind != EntryKind.App) { SearchSources.Open(a); return; }
         try
         {
-            Process.Start(new ProcessStartInfo(ParsingName(a)!) { UseShellExecute = true });
+            string target = ParsingName(a)!;
+            if (Unelevated.TryStart(target)) return;
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
         }
         catch (Exception e)
         {
