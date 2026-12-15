@@ -94,6 +94,7 @@ public sealed class App : Application
         _hook = new KeyboardHook(Dispatcher, OnWindowsKeyTap) { Enabled = Settings.SuperKey };
         _hook.Start();
         Usage.Load();
+        AppCatalog.LoadCache(); // last session's apps: search works before the fresh list is read
         Mru.Start();
 
         _overview = new OverviewWindow();

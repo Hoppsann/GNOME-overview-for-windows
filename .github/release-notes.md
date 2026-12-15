@@ -1,6 +1,9 @@
-## What's new in 1.13.0
-- **Over 50 more Settings pages**, from Microsoft's own list of Settings links: Sound devices, Microphone and Speaker properties, Advanced display (`refresh rate`), Disks & volumes, Storage Sense, Device encryption (`bitlocker`), Region formats, Dynamic Lighting (`rgb`), Manage known networks (`forget wifi`), Visual effects, Keyboard accessibility (`sticky keys`), Active hours, Optional updates, Check for updates, Windows Hello setup, every Privacy permission page, and more.
-- **Typing slips are forgiven**: `dsicord` finds Discord, `chorme` Chrome, `spotofy` Spotify. Only when nothing matches properly, and only if the first letter is right, so `weather` still searches the web. Enter opens the app.
+## What's new in 1.13.1
+- **Fixed: search could find no apps at all**, only Settings, files and web search. Since 1.10 the app list was only made available after Control Panel had been read too, and reading Control Panel loads other companies' panels (graphics and sound drivers); if one of them hung, the app list never arrived. Now:
+  - the apps are available the moment they're read, before anything else,
+  - Control Panel and drives are read separately, each with a time limit, and skipped if they hang,
+  - reading the app list itself has a time limit too, with the Start Menu shortcuts standing in,
+  - the app list is saved, so search has all your apps from the first second after signing in.
 
 ## Download
 - **`Overview-Setup.exe`**: the installer. Choose *Start with Windows*, *Check for updates automatically* and *Desktop shortcut*. Installs for your user only, no admin needed. If you already have Overview installed with updates on, it will offer this version by itself.

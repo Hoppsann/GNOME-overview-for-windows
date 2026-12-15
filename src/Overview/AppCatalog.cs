@@ -40,6 +40,8 @@ internal static class AppCatalog
     sealed class Snapshot
     {
         public List<AppEntry> Apps = new();
+        /// <summary>Read from apps.json at startup: names and ids only, exes not worked out yet.</summary>
+        public bool FromCache;
         /// <summary>Searchable but not in the grid: hidden Start Menu shortcuts, Control Panel items.</summary>
         public List<AppEntry> Extras = new();
         public Dictionary<string, string> NameById = new(StringComparer.OrdinalIgnoreCase);
@@ -144,11 +146,17 @@ internal static class AppCatalog
         {
             try
             {
-                var list = LoadShellApps();
+                // The full list of apps comes from the shell; if it hangs, the Start Menu shortcuts stand in.
+                var list = RunWithTimeout(LoadShellApps, TimeSpan.FromSeconds(30), "the app list") ?? new();
                 var startMenu = LoadStartMenu();
                 if (list.Count == 0) { list = startMenu; startMenu = new(); }
-                var extras = BuildExtras(list, startMenu);
-                Publish(list, extras);
+                // The apps first, at once: nothing slower may hold them back.
+                var extras = HiddenShortcuts(list, startMenu);
+                Publish(list, extras.Concat(_slowExtras).ToList());
+                // Then Control Panel and drives, each with a time limit: reading Control Panel loads
+                // other companies' panels (graphics, sound drivers), and one that hangs must not stall search.
+                var slow = LoadSlowExtras(list.Select(a => a.Name).Concat(extras.Select(e => e.Name)));
+                if (slow != null) { _slowExtras = slow; Publish(list, extras.Concat(slow).ToList()); }
                 Preload(list);
             }
             catch (Exception e)
@@ -171,23 +179,95 @@ internal static class AppCatalog
 
     /// <summary>
     /// Start Menu shortcuts that "All apps" doesn't list (Windows Tools such as Services, Event Viewer
-    /// and Registry Editor live there), plus Control Panel items and tasks. Start's search finds these.
+    /// and Registry Editor live there). Start's search finds these.
     /// </summary>
-    static List<AppEntry> BuildExtras(List<AppEntry> apps, List<AppEntry> startMenu)
+    static List<AppEntry> HiddenShortcuts(List<AppEntry> apps, List<AppEntry> startMenu)
     {
         var names = new HashSet<string>(apps.Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
         var extras = new List<AppEntry>();
         foreach (var e in startMenu)
             if (names.Add(e.Name)) { e.HiddenFromGrid = true; extras.Add(e); }
+        return extras;
+    }
+
+    static List<AppEntry> _slowExtras = new();
+    static bool _controlPanelHung;
+
+    /// <summary>Control Panel items and tasks, and places and drives, each on its own thread with a
+    /// time limit. Null if nothing new could be read.</summary>
+    static List<AppEntry>? LoadSlowExtras(IEnumerable<string> taken)
+    {
+        var names = new HashSet<string>(taken, StringComparer.OrdinalIgnoreCase);
+        var result = new List<AppEntry>();
+        bool any = false;
+        if (!_controlPanelHung)
+        {
+            var cp = RunWithTimeout(SearchSources.LoadControlPanel, TimeSpan.FromSeconds(20), "Control Panel");
+            if (cp == null) _controlPanelHung = true; // don't try again this session
+            else { any = true; foreach (var e in cp) if (names.Add(e.Name)) result.Add(e); }
+        }
+        else result.AddRange(_slowExtras.Where(e => e.Kind == EntryKind.ControlPanel && names.Add(e.Name)));
+        var places = RunWithTimeout(SearchSources.LoadPlaces, TimeSpan.FromSeconds(8), "places");
+        if (places != null) { any = true; result.AddRange(places); }
+        else result.AddRange(_slowExtras.Where(e => e.Kind != EntryKind.ControlPanel));
+        return any ? result : null;
+    }
+
+    /// <summary>Runs <paramref name="load"/> on its own STA thread; gives up on it after <paramref name="limit"/>
+    /// (the thread is left to finish or not on its own) and returns null then, or if it failed.</summary>
+    static List<AppEntry>? RunWithTimeout(Func<List<AppEntry>> load, TimeSpan limit, string what)
+    {
+        List<AppEntry>? result = null;
+        var t = new Thread(() =>
+        {
+            try { result = load(); }
+            catch (Exception e) { Log.Write($"{what}: {e.Message}"); }
+        })
+        { IsBackground = true, Name = "Overview " + what, Priority = ThreadPriority.BelowNormal };
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        if (t.Join(limit)) return result;
+        Log.Write($"reading {what} took over {limit.TotalSeconds:0} s: skipped");
+        return null;
+    }
+
+    // ------------------------------------------------------------------ saved list
+
+    sealed record CachedApp(string Name, string Id, bool IsShellApp);
+    static string CachePath => Path.Combine(Settings.DataDir, "apps.json");
+
+    /// <summary>
+    /// The app list from last time, so search has every app from the first second after signing in,
+    /// before Windows has answered (and even if reading the list fails). The fresh list replaces it.
+    /// </summary>
+    public static void LoadCache()
+    {
         try
         {
-            foreach (var e in SearchSources.LoadControlPanel())
-                if (names.Add(e.Name)) extras.Add(e);
+            if (!File.Exists(CachePath) || _snap.Apps.Count > 0) return;
+            var cached = System.Text.Json.JsonSerializer.Deserialize<List<CachedApp>>(File.ReadAllText(CachePath));
+            if (cached == null || cached.Count == 0) return;
+            var list = cached.Select(c => new AppEntry { Name = c.Name, Id = c.Id, IsShellApp = c.IsShellApp }).ToList();
+            var snap = new Snapshot { Apps = list, FromCache = true, ExeToId = new(StringComparer.OrdinalIgnoreCase) };
+            foreach (var a in list) snap.NameById.TryAdd(a.Id, a.Name);
+            if (_snap.Apps.Count == 0) _snap = snap;
+            Log.Write($"app list from last time: {list.Count} apps");
         }
-        catch (Exception e) { Log.Write(e); }
-        try { extras.AddRange(SearchSources.LoadPlaces()); }
-        catch (Exception e) { Log.Write(e); }
-        return extras;
+        catch (Exception e) { Log.Write("app cache: " + e.Message); }
+    }
+
+    static void SaveCache(List<AppEntry> list)
+    {
+        try
+        {
+            if (list.Count == 0) return;
+            var data = list.Select(a => new CachedApp(a.Name, a.Id, a.IsShellApp)).ToList();
+            Directory.CreateDirectory(Settings.DataDir);
+            string tmp = CachePath + ".tmp";
+            File.WriteAllText(tmp, System.Text.Json.JsonSerializer.Serialize(data));
+            File.Move(tmp, CachePath, true);
+        }
+        catch (Exception e) { Log.Write("app cache: " + e.Message); }
     }
 
     static void Publish(List<AppEntry> list, List<AppEntry> extras)
@@ -195,7 +275,7 @@ internal static class AppCatalog
         // Same apps as before: keep the old list, so the app grid doesn't rebuild hundreds of tiles,
         // and only work out the exes of the extras again.
         var old = _snap;
-        bool same = old.Apps.Count == list.Count;
+        bool same = !old.FromCache && old.Apps.Count == list.Count;
         for (int i = 0; i < list.Count && same; i++)
             same = old.Apps[i].Id == list[i].Id && old.Apps[i].Name == list[i].Name;
         if (same) list = old.Apps;
@@ -212,6 +292,7 @@ internal static class AppCatalog
             snap.ExeToId = map;
         }
         catch (Exception e) { Log.Write(e); }
+        if (!same) SaveCache(list);
         if (!same || extrasChanged)
         {
             if (old.Apps.Count > 0) Log.Write($"app list changed: {old.Apps.Count} → {list.Count} apps");
