@@ -148,7 +148,9 @@ internal static class AppCatalog
             {
                 // The full list of apps comes from the shell; if it hangs, the Start Menu shortcuts stand in.
                 var list = RunWithTimeout(LoadShellApps, TimeSpan.FromSeconds(30), "the app list") ?? new();
-                var startMenu = LoadStartMenu();
+                List<AppEntry> startMenu;
+                try { startMenu = LoadStartMenu(); }
+                catch (Exception e) { Log.Write(e); startMenu = new(); } // never at the cost of the apps
                 if (list.Count == 0) { list = startMenu; startMenu = new(); }
                 // The apps first, at once: nothing slower may hold them back.
                 var extras = HiddenShortcuts(list, startMenu);
@@ -405,18 +407,31 @@ internal static class AppCatalog
                  })
         {
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
-            IEnumerable<string> files;
-            try { files = Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories); }
-            catch { continue; }
-            foreach (var f in files)
+            try
             {
-                string name = Path.GetFileNameWithoutExtension(f);
-                if (!Keep(name, f) || !seen.Add(name)) continue;
-                list.Add(new AppEntry { Name = name, Id = f, IsShellApp = false });
+                foreach (var f in Directory.EnumerateFiles(root, "*.lnk", ShortcutSearch))
+                {
+                    string name = Path.GetFileNameWithoutExtension(f);
+                    if (!Keep(name, f) || !seen.Add(name)) continue;
+                    list.Add(new AppEntry { Name = name, Id = f, IsShellApp = false });
+                }
             }
+            catch (Exception e) { Log.Write($"start menu {root}: {e.Message}"); }
         }
         return list;
     }
+
+    /// <summary>
+    /// How to walk the Start Menu folders: skip folders we may not open, and skip junctions. Windows
+    /// keeps old, locked junctions there in some languages (Norwegian "Programmer" → "Programs"),
+    /// and reading one used to throw and lose the whole app list.
+    /// </summary>
+    public static readonly EnumerationOptions ShortcutSearch = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = true,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
 
     static bool Keep(string? name, string? path)
     {

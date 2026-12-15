@@ -98,7 +98,7 @@ internal static class ShellActions
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
             try
             {
-                var hit = Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories)
+                var hit = Directory.EnumerateFiles(root, "*.lnk", AppCatalog.ShortcutSearch)
                                    .FirstOrDefault(f => string.Equals(Path.GetFileName(f), file, StringComparison.OrdinalIgnoreCase));
                 if (hit != null) return hit;
             }
