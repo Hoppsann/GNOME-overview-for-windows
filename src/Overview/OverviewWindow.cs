@@ -1690,8 +1690,14 @@ internal sealed class OverviewWindow : Window
 
     // ------------------------------------------------------------------ search
 
+    DateTime _textChangedAt = DateTime.MinValue;
+
+    /// <summary>Backspace/Del close windows only on a fresh press, once the box has been empty for a moment.</summary>
+    bool CloseKeysReady(KeyEventArgs e) => !e.IsRepeat && (DateTime.UtcNow - _textChangedAt).TotalMilliseconds > 800;
+
     void OnQueryChanged()
     {
+        _textChangedAt = DateTime.UtcNow;
         if (_state != State.Open) return;
         LockHover();
         if (_gridMode && Searching) LeaveGrid(); // typing in the app grid switches to search results
@@ -2077,7 +2083,12 @@ internal sealed class OverviewWindow : Window
                 else if (_search.Text.Trim().Length == 0) Dismiss(null);
                 break;
             // With an empty search box: Backspace closes the selected window normally, Del force-closes it.
-            // While typing, both keys edit the search text as usual.
+            // While typing, both keys edit the search text as usual. Erasing what you typed must never
+            // run on into closing windows: a held key (auto-repeat) never closes, and neither does a
+            // press within a moment of the box becoming empty.
+            case Key.Back or Key.Delete when _search.Text.Length == 0 && _sel is Tile && !CloseKeysReady(e):
+                e.Handled = true;
+                break;
             case Key.Back when _search.Text.Length == 0 && _sel is Tile closeTile:
                 e.Handled = true;
                 LockHover();

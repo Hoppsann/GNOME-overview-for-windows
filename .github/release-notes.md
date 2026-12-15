@@ -1,6 +1,5 @@
-## What's new in 1.13.2
-- **Fixed for real: search found no apps on some PCs** (since 1.10). Windows keeps old, locked folder links in the Start Menu in some languages (on Norwegian Windows: *Start Menu\Programmer*). Reading the Start Menu stopped with "access denied" at that link, and that error threw away the whole app list, so search only showed Settings, files and web search. Now locked folders and links are skipped, and a problem reading the Start Menu can never cost the app list again.
-- Also fixed: *Open file location* could fail for the same reason.
+## What's new in 1.13.3
+- **Erasing your search no longer closes windows.** With an empty search box, Backspace closes the selected window (and Del force-closes it). Holding Backspace to erase what you typed used to run on into closing windows once the text was gone. Now a held key never closes anything, and neither does a press within a moment of the box becoming empty; press Backspace again once you mean it.
 
 ## Download
 - **`Overview-Setup.exe`**: the installer. Choose *Start with Windows*, *Check for updates automatically* and *Desktop shortcut*. Installs for your user only, no admin needed. If you already have Overview installed with updates on, it will offer this version by itself.
